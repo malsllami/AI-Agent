@@ -15,7 +15,12 @@
 // Each project's Web App API endpoint
 const رابط_سهم = 'https://script.google.com/macros/s/AKfycbw349NF15pxwkEdrxp1E87d2dFpPybHD36Rg4t10GF00ch4k33ktWaf2WscA23bRd-3/exec';
 const رابط_تصاريح_العمل = 'https://script.google.com/macros/s/AKfycbzjoEvy_CWsYMQ8r3cG7b0W6biDI1vA28s3P6t5dz_f6eZ6Fkn-SvEOKy2wm6KZJTxYFg/exec';
-const رابط_احداثيات_المحطات = 'https://script.google.com/macros/s/AKfycbyxZUSLZNa6UlZLINsfAEe8CmQPoNGJbpnNtUDxP019TfL8uLh_5fuP0e5HE6daP8dh1w/exec';
+// (5 ديسمبر) نفس رابط الخادم الذي يستخدمه الموقع الحي (config/الإعدادات.js ← API_BASE_URL)، بدل رابط نشر آخر خاص بالمالك
+// The same server link the live site uses, instead of another owner-only deployment link
+const رابط_احداثيات_المحطات = 'https://script.google.com/macros/s/AKfycbyd7VFBzQQn7-mH4yh604eMdTFmmxLHD1ovPbjSPvsCmVGJySHD7FbgmoCcTidvXxVv5A/exec';
+// (5 ديسمبر) خادم المحطات يرفض أي طلب بلا رقم إصدار منذ 4 ديسمبر؛ الفحص يقرأ رقم الإصدار المنشور من sw.js فيتبع كل نشر تلقائيًا
+// The stations server refuses any request without a release number since 4 Dec; the check reads the live release from sw.js
+const رابط_عامل_خدمة_احداثيات_المحطات = 'https://malsllami.github.io/Maps-of-Substations/sw.js';
 
 // عائلة السلامي: مبنية على Supabase (Edge Functions) — رابط مختلف عن باقي
 // المشاريع (لا يمر عبر Google Apps Script). المفتاح "anon" هنا مفتاح عام
@@ -436,7 +441,7 @@ function فحص_سهم_() {
   const فشل_بيانات = !بيانات.نجح || (بيانات.بيانات && بيانات.بيانات.error);
   const فحص_بيانات = بناء_نتيجة_فحص_('SAHM.OVERVIEW', 'getOverviewBundle', true, بيانات, فشل_بيانات);
 
-  return تلخيص_نتائج_الفحص_(اسم, [فحص_دخول, فحص_بيانات]);
+  return تلخيص_نتائج_الفحص_(اسم, [فحص_موقع, فحص_دخول, فحص_بيانات]);
 }
 
 /** فحص "تصاريح العمل": login+getMyProfile (Core)، listMyOperations (Secondary — فشله لا يعني توقف) */
@@ -563,6 +568,23 @@ function فحص_عائلة_السلامي_العميق_() {
   return تلخيص_نتائج_الفحص_(اسم, [فحص_دخول, فحص_صحة, فحص_استخدام]);
 }
 
+/**
+ * رقم الإصدار المنشور لموقع احداثيات المحطات من sw.js الحي: { نجح، إصدار، ختم، زمن_ms، رمز_HTTP، رسالة }.
+ * The live release of the stations site from its published sw.js. Read-only GET on GitHub Pages (no Apps Script quota).
+ */
+function إصدار_احداثيات_المحطات_() {
+  const بداية = Date.now();
+  try {
+    const رد = UrlFetchApp.fetch(رابط_عامل_خدمة_احداثيات_المحطات + '?t=' + بداية, { muteHttpExceptions: true, followRedirects: true });
+    const نص = رد.getContentText(), رمز = رد.getResponseCode();
+    const إصدار = (/const\s+SW_RELEASE\s*=\s*(\d+)/.exec(نص) || [])[1], ختم = (/const\s+SW_BUILD\s*=\s*'([^']+)'/.exec(نص) || [])[1];
+    if (رمز !== 200 || !إصدار) return { نجح: false, زمن_ms: Date.now() - بداية, رمز_HTTP: رمز, بيانات: { error: 'تعذّر قراءة رقم الإصدار من sw.js المنشور' } };
+    return { نجح: true, إصدار: Number(إصدار), ختم: ختم || '', زمن_ms: Date.now() - بداية, رمز_HTTP: رمز, بيانات: { success: true } };
+  } catch (خطأ) {
+    return { نجح: false, زمن_ms: Date.now() - بداية, رمز_HTTP: '', بيانات: { error: 'تعذّر الوصول لموقع احداثيات المحطات: ' + خطأ.message } };
+  }
+}
+
 /** فحص "احداثيات المحطات" الدوري (كل 12 ساعة): تسجيل دخول (Core) + نبضة ping خفيفة (Core) —
  * إجراء ping موجود بالكود فعليًا ولم يكن مُستخدَمًا؛ getStats الأثقل انتقل لفحص عميق يومي منفصل
  * (فحص_احداثيات_المحطات_العميق_) بدل استدعائه كل 12 ساعة. الدخول بالبصمة يبقى غير قابل للفحص
@@ -570,28 +592,39 @@ function فحص_عائلة_السلامي_العميق_() {
 function فحص_احداثيات_المحطات_() {
   const اسم = 'احداثيات المحطات';
 
-  const دخول = استدعاء_api_(رابط_احداثيات_المحطات, { action: 'loginByPhone', phone: '+966555555555' });
+  // (5 ديسمبر) الموقع المنشور ورقم إصداره أولًا (Core) — the published site and its release first
+  const موقع = إصدار_احداثيات_المحطات_();
+  const فحص_موقع = بناء_نتيجة_فحص_('STATIONS.SITE', 'sw.js', true, موقع, !موقع.نجح);
+  if (!موقع.نجح) return تلخيص_نتائج_الفحص_(اسم, [فحص_موقع]);
+  const نسخة = { appRelease: موقع.إصدار, appVersion: موقع.ختم };
+
+  const دخول = استدعاء_api_(رابط_احداثيات_المحطات, Object.assign({ action: 'loginByPhone', phone: '+966555555555' }, نسخة));
   const فشل_دخول = !دخول.نجح || (دخول.بيانات && دخول.بيانات.error);
   const فحص_دخول = بناء_نتيجة_فحص_('STATIONS.LOGIN', 'loginByPhone', true, دخول, فشل_دخول);
-  if (فشل_دخول) return تلخيص_نتائج_الفحص_(اسم, [فحص_دخول]);
+  if (فشل_دخول) return تلخيص_نتائج_الفحص_(اسم, [فحص_موقع, فحص_دخول]);
 
   const نبضة = استدعاء_api_(رابط_احداثيات_المحطات, { action: 'ping' });
   const فشل_نبضة = !نبضة.نجح || !نبضة.بيانات || !نبضة.بيانات.success;
   const فحص_نبضة = بناء_نتيجة_فحص_('STATIONS.PING', 'ping', true, نبضة, فشل_نبضة);
 
-  return تلخيص_نتائج_الفحص_(اسم, [فحص_دخول, فحص_نبضة]);
+  return تلخيص_نتائج_الفحص_(اسم, [فحص_موقع, فحص_دخول, فحص_نبضة]);
 }
 
 /** فحص عميق يومي منفصل (تشغيل_الفحص_العميق_اليومي أدناه): يختبر getStats الفعلي (أثقل من ping) —
  * منفصل عمدًا عن الفحص الدوري كل 12 ساعة تفاديًا لاستدعاء ثقيل متكرر بلا داعٍ */
 function فحص_احداثيات_المحطات_العميق_() {
   const اسم = 'احداثيات المحطات';
-  const دخول = استدعاء_api_(رابط_احداثيات_المحطات, { action: 'loginByPhone', phone: '+966555555555' });
+  const موقع = إصدار_احداثيات_المحطات_();
+  const فحص_موقع = بناء_نتيجة_فحص_('STATIONS.SITE', 'sw.js', true, موقع, !موقع.نجح);
+  if (!موقع.نجح) return تلخيص_نتائج_الفحص_(اسم, [فحص_موقع]);
+  const نسخة = { appRelease: موقع.إصدار, appVersion: موقع.ختم };
+
+  const دخول = استدعاء_api_(رابط_احداثيات_المحطات, Object.assign({ action: 'loginByPhone', phone: '+966555555555' }, نسخة));
   const فشل_دخول = !دخول.نجح || (دخول.بيانات && دخول.بيانات.error);
   const فحص_دخول = بناء_نتيجة_فحص_('STATIONS.LOGIN', 'loginByPhone', true, دخول, فشل_دخول);
-  if (فشل_دخول) return تلخيص_نتائج_الفحص_(اسم, [فحص_دخول]);
+  if (فشل_دخول) return تلخيص_نتائج_الفحص_(اسم, [فحص_موقع, فحص_دخول]);
 
-  const بيانات = استدعاء_api_(رابط_احداثيات_المحطات, { action: 'getStats', phone: '+966555555555' });
+  const بيانات = استدعاء_api_(رابط_احداثيات_المحطات, Object.assign({ action: 'getStats', phone: '+966555555555' }, نسخة));
   const فشل_بيانات = !بيانات.نجح || (بيانات.بيانات && بيانات.بيانات.error);
   const فحص_بيانات = بناء_نتيجة_فحص_('STATIONS.GET_STATS', 'getStats', true, بيانات, فشل_بيانات);
 
